@@ -1,0 +1,240 @@
+"""mesh-to-usd always writes +Z up, meters: tall-in-Y glTF/OBJ, Y-up centimeter USD and FBX files all come out tall in
+Z, materials survive a reference to the default prim, and each source material/texture is written once.
+
+run: nix run .#test   (or: python tests/test_mesh_to_usd.py with trimesh + usd-core, and assimp on PATH for FBX)
+"""
+
+import io
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+import trimesh
+from PIL import Image
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.path.join(HERE, "fixtures")
+MESH_TO_USD = shlex.split(os.environ.get("MESH_TO_USD") or f"{shlex.quote(sys.executable)} {shlex.quote(os.path.join(HERE, '..', 'python', 'mesh_to_usd.py'))}")
+
+
+def convert(source, output, *flags):
+    result = subprocess.run([*MESH_TO_USD, source, output, *flags], capture_output=True, text=True)
+    assert result.returncode == 0, f"mesh-to-usd {source} failed:\n{result.stdout}\n{result.stderr}"
+    return result.stdout
+
+
+def bounds(path, prim_path=None):
+    stage = Usd.Stage.Open(path)
+    assert UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z, "stage is not Z up"
+    assert UsdGeom.GetStageMetersPerUnit(stage) == 1.0, "stage is not in meters"
+    prim = stage.GetPrimAtPath(prim_path) if prim_path else stage.GetDefaultPrim()
+    box = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render]).ComputeWorldBound(prim).ComputeAlignedRange()
+    return np.array(box.GetMin()), np.array(box.GetMax())
+
+
+def assert_size(path, expected, label, prim_path=None):
+    lo, hi = bounds(path, prim_path)
+    size = hi - lo
+    assert np.allclose(size, expected, atol=1e-3), f"{label}: size {np.round(size, 3)} != {expected}"
+    assert abs(lo[2]) < 1e-3, f"{label}: bottom at z={lo[2]:.3f}, not on the ground"
+
+
+def tall_in_y_with_front_nub():
+    """a 0.2 x 1.0 x 0.4 box standing on y=0 (tall in +Y, glTF's up) with a small nub on its +Z face (glTF's front)"""
+    body = trimesh.creation.box(extents=(0.2, 1.0, 0.4))
+    body.apply_translation((0, 0.5, 0))
+    nub = trimesh.creation.box(extents=(0.05, 0.05, 0.1))
+    nub.apply_translation((0, 0.5, 0.25))
+    return body, nub
+
+
+def nub_center(path):
+    """where the nub (the smaller mesh) ends up"""
+    stage = Usd.Stage.Open(path)
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+    boxes = []
+    for prim in stage.Traverse():
+        if prim.IsA(UsdGeom.Mesh):
+            box = cache.ComputeWorldBound(prim).ComputeAlignedRange()
+            boxes.append((box.GetSize()[0] * box.GetSize()[1] * box.GetSize()[2], np.array(box.GetMidpoint())))
+    return min(boxes, key=lambda each: each[0])[1]
+
+
+def test_gltf(work):
+    body, nub = tall_in_y_with_front_nub()
+    scene = trimesh.Scene()
+    scene.add_geometry(body, node_name="body", geom_name="body")
+    scene.add_geometry(nub, node_name="nub", geom_name="nub")
+    glb = os.path.join(work, "tall.glb")
+    scene.export(glb)
+    out = os.path.join(work, "gltf.usda")
+    convert(glb, out)
+    assert_size(out, [0.2, 0.5, 1.0], "glb")  # body 0.4 deep plus the nub poking 0.1 out the front
+    # +90 deg about X: glTF's front (+Z) is -Y, handedness kept
+    assert nub_center(out)[1] < -0.2, f"glb: front nub at {nub_center(out)}, expected on -Y"
+    # --front +z turns glTF's front to +X
+    out = os.path.join(work, "gltf_front.usda")
+    convert(glb, out, "--front", "+z")
+    assert nub_center(out)[0] > 0.2, f"glb --front +z: nub at {nub_center(out)}, expected on +X"
+    # --up z: the file is taken as already Z up (so it stays tall in Y)
+    out = os.path.join(work, "gltf_up_z.usda")
+    convert(glb, out, "--up", "z")
+    lo, hi = bounds(out)
+    assert (hi - lo)[1] > 0.99, "--up z still turned the model"
+    # --unit cm: a file in centimeters
+    out = os.path.join(work, "gltf_cm.usda")
+    convert(glb, out, "--unit", "cm")
+    lo, hi = bounds(out)
+    assert abs((hi - lo)[2] - 0.01) < 1e-4, f"--unit cm: height {(hi - lo)[2]}"
+
+
+def test_obj(work):
+    body, _ = tall_in_y_with_front_nub()
+    obj = os.path.join(work, "tall.obj")
+    body.export(obj)
+    out = os.path.join(work, "obj.usda")
+    convert(obj, out)
+    assert_size(out, [0.2, 0.4, 1.0], "obj")
+
+
+def test_usd_y_up_centimeters(work):
+    """a Y-up stage in centimeters whose material sits in a root /Looks beside the default prim"""
+    source = os.path.join(work, "y_up_cm.usda")
+    stage = Usd.Stage.CreateNew(source)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+    UsdGeom.SetStageMetersPerUnit(stage, 0.01)
+    model = UsdGeom.Xform.Define(stage, "/model")
+    stage.SetDefaultPrim(model.GetPrim())
+    body = trimesh.creation.box(extents=(20, 100, 40))
+    body.apply_translation((0, 50, 0))
+    mesh = UsdGeom.Mesh.Define(stage, "/model/body")
+    mesh.CreatePointsAttr([Gf.Vec3f(*map(float, p)) for p in body.vertices])
+    mesh.CreateFaceVertexCountsAttr([3] * len(body.faces))
+    mesh.CreateFaceVertexIndicesAttr([int(i) for i in body.faces.reshape(-1)])
+    material = UsdShade.Material.Define(stage, "/Looks/red")
+    shader = UsdShade.Shader.Define(stage, "/Looks/red/surface")
+    shader.CreateIdAttr("UsdPreviewSurface")
+    shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(1, 0, 0))
+    material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+    UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+    stage.GetRootLayer().Save()
+
+    out = os.path.join(work, "usd.usda")
+    convert(source, out)
+    assert_size(out, [0.2, 0.4, 1.0], "usd (Y up, cm)")
+    assert_bindings_survive_reference(out, "usd")
+
+
+def assert_bindings_survive_reference(path, label):
+    """a scene referencing the file by its default prim, with its own pose on the reference, still has every material"""
+    scene = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(scene, UsdGeom.Tokens.z)
+    placed = UsdGeom.Xform.Define(scene, "/World/placed")
+    placed.GetPrim().GetReferences().AddReference(path)
+    # the scene's own pose replaces the reference's op stack: the up/unit correction must not live there
+    placed.ClearXformOpOrder()
+    placed.AddTranslateOp().Set(Gf.Vec3d(10, 0, 0))
+    meshes = [prim for prim in Usd.PrimRange(placed.GetPrim()) if prim.IsA(UsdGeom.Mesh) and UsdGeom.Imageable(prim).ComputePurpose() != UsdGeom.Tokens.guide]
+    assert meshes, f"{label}: the reference brought no meshes"
+    for prim in meshes:
+        bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
+        assert bound and bound.GetPrim().IsValid(), f"{label}: {prim.GetPath()} lost its material through the reference"
+    box = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render]).ComputeWorldBound(placed.GetPrim()).ComputeAlignedRange()
+    lo, hi = bounds(path)
+    assert np.allclose(np.array(box.GetSize()), hi - lo, atol=1e-3), f"{label}: the correction was lost when the scene posed the reference"
+
+
+def test_materials_and_textures(work):
+    """three meshes share one textured JPEG material, one has a plain one: two Materials, one texture file, its bytes as shipped"""
+    buffer = io.BytesIO()
+    Image.fromarray((np.random.default_rng(0).random((16, 16, 3)) * 255).astype(np.uint8)).save(buffer, "JPEG")
+    jpeg = buffer.getvalue()
+    paint = trimesh.visual.material.PBRMaterial(name="car paint", baseColorTexture=Image.open(io.BytesIO(jpeg)))
+    glass = trimesh.visual.material.PBRMaterial(name="glass", baseColorFactor=[200, 220, 255, 100])
+    scene = trimesh.Scene()
+    for index in range(3):
+        part = trimesh.creation.box(extents=(0.3, 0.3, 0.3))
+        part.apply_translation((index, 0.15, 0))
+        part.visual = trimesh.visual.TextureVisuals(uv=np.random.default_rng(index).random((len(part.vertices), 2)), material=paint)
+        scene.add_geometry(part, node_name=f"panel_{index}", geom_name=f"panel_{index}")
+    window = trimesh.creation.box(extents=(0.3, 0.3, 0.3))
+    window.visual = trimesh.visual.TextureVisuals(material=glass)
+    scene.add_geometry(window, node_name="window", geom_name="window")
+    glb = os.path.join(work, "materials.glb")
+    scene.export(glb)
+    out = os.path.join(work, "materials", "model.usda")
+    os.makedirs(os.path.dirname(out))
+    convert(glb, out, "--root", "model")
+    stage = Usd.Stage.Open(out)
+    materials = [prim for prim in stage.Traverse() if prim.IsA(UsdShade.Material)]
+    names = sorted(prim.GetName() for prim in materials)
+    assert names == ["car_paint", "glass"], f"materials {names}, expected one per source material"
+    assert all(str(prim.GetPath()).startswith("/model/Looks/") for prim in materials), "materials are not under the default prim"
+    textures = os.listdir(os.path.join(work, "materials", "model_textures"))
+    assert len(textures) == 1 and textures[0].endswith(".jpg"), f"textures {textures}, expected one .jpg"
+    written = open(os.path.join(work, "materials", "model_textures", textures[0]), "rb").read()
+    assert Image.open(io.BytesIO(written)).format == "JPEG" and written in open(glb, "rb").read(), "texture re-encoded, not the bytes the glb ships"
+    assert_bindings_survive_reference(out, "materials")
+
+
+def test_real_library_car(work):
+    """a downloaded car (88 meshes, 16 materials, 15 textures) keeps its counts; skipped where it is not cached"""
+    glb = os.path.expanduser("~/.cache/recording2sim/assets/car_sedan_2/model.glb")
+    if not os.path.exists(glb):
+        return "skipped (no ~/.cache/recording2sim/assets/car_sedan_2/model.glb)"
+    scene = trimesh.load(glb, force="scene", process=False)
+    source_materials = {id(m.visual.material): m.visual.material for m in scene.geometry.values() if getattr(m.visual, "material", None) is not None}
+    source_images = {id(m.baseColorTexture) for m in source_materials.values() if getattr(m, "baseColorTexture", None) is not None}
+    out = os.path.join(work, "car", "model.usda")
+    os.makedirs(os.path.dirname(out))
+    convert(glb, out, "--root", "model")
+    stage = Usd.Stage.Open(out)
+    materials = [prim for prim in stage.Traverse() if prim.IsA(UsdShade.Material)]
+    assert len(materials) == len(source_materials), f"car: {len(materials)} materials for {len(source_materials)} source materials"
+    assert {p.GetCustomDataByKey("sourceName") for p in materials} == {m.name for m in source_materials.values()}, "car: material names changed"
+    textures = os.listdir(os.path.join(work, "car", "model_textures"))
+    assert len(textures) == len(source_images), f"car: {len(textures)} texture files for {len(source_images)} source images"
+    lo, hi = bounds(out)
+    size = hi - lo
+    assert size[0] > size[1] > size[2], f"car: size {np.round(size, 2)} is not long in X, wide in Y, low in Z"
+    assert_bindings_survive_reference(out, "car")
+
+
+def test_fbx(work):
+    """Blender-made FBX files of a 0.2 x 0.4 x 1.0 box (Blender's X, Y, Z): Y up and Z up in centimeters, Y up in meters"""
+    for name in ("tall_y_up.fbx", "tall_z_up.fbx", "tall_meters.fbx"):
+        out = os.path.join(work, name.replace(".fbx", ".usda"))
+        convert(os.path.join(FIXTURES, name), out)
+        lo, hi = bounds(out)
+        size = hi - lo
+        assert abs(size[2] - 1.0) < 1e-3 and abs(lo[2]) < 1e-3, f"{name}: size {np.round(size, 3)}, bottom {lo[2]:.3f}: not 1 m tall standing on z=0"
+        assert np.allclose(sorted(size[:2]), [0.2, 0.4], atol=1e-3), f"{name}: footprint {np.round(size[:2], 3)}"
+    # a file whose settings lie: --up names its real up axis (here: says Z, and Z it is, so --up z changes nothing)
+    out = os.path.join(work, "z_up_override.usda")
+    convert(os.path.join(FIXTURES, "tall_z_up.fbx"), out, "--up", "z")
+    lo, hi = bounds(out)
+    assert abs((hi - lo)[2] - 1.0) < 1e-3, f"tall_z_up.fbx --up z: size {np.round(hi - lo, 3)}"
+
+
+def main():
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="mesh_to_usd_test_") as work:
+        for name, test in [(k, v) for k, v in globals().items() if k.startswith("test_") and callable(v)]:
+            case = os.path.join(work, name)
+            os.makedirs(case)
+            try:
+                note = test(case)
+                print(f"ok    {name}{' ' + note if note else ''}")
+            except Exception as error:
+                failures += 1
+                print(f"FAIL  {name}: {type(error).__name__ + ': ' if not isinstance(error, AssertionError) else ''}{error}")
+    print(f"{failures} failed" if failures else "all passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

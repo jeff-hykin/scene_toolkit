@@ -49,7 +49,13 @@
                         exec "$env_dir/bin/python" "$@"
                     '';
                     pyTool = name: script: pkgs.writeShellScriptBin name ''
+                        export SCENE_TOOLKIT_ASSIMP="''${SCENE_TOOLKIT_ASSIMP:-${pkgs.assimp}/bin/assimp}"
                         exec ${pythonEnv}/bin/scene-toolkit-python "${src}/python/${script}" "$@"
+                    '';
+                    # the mesh-to-usd tests (tests/), against this flake's mesh-to-usd
+                    tests = pkgs.writeShellScriptBin "scene-toolkit-test" ''
+                        export MESH_TO_USD="${pyTool "mesh-to-usd" "mesh_to_usd.py"}/bin/mesh-to-usd"
+                        exec ${pythonEnv}/bin/scene-toolkit-python "${./tests}/test_mesh_to_usd.py" "$@"
                     '';
                     usdTool = name: pkgs.writeShellScriptBin name ''
                         exec ${pythonEnv}/bin/scene-toolkit-python "${src}/python/usd_tools.py" ${name} "$@"
@@ -87,7 +93,7 @@
                                 if [ "$skip_next" = 1 ]; then skip_next=0; continue; fi
                                 case "$arg" in --root) skip_next=1 ;; -*) ;; *) positional+=("$arg") ;; esac
                             done
-                            ${pyTool "mesh-to-usd" "mesh_to_usd.py"}/bin/mesh-to-usd --z-up "$SCENE_TOOLKIT_FALLBACK_GLB" "''${positional[1]}"
+                            ${pyTool "mesh-to-usd" "mesh_to_usd.py"}/bin/mesh-to-usd "$SCENE_TOOLKIT_FALLBACK_GLB" "''${positional[1]}"
                         fi
                     '';
                     toolNames = [ "mesh-to-usd" "mjcf-to-usd" "usdcat" "usdtree" "usdchecker" "usdzip" "coacd" "gltf-transform" "assimp" ];
@@ -95,7 +101,7 @@
                         cat <<'EOF'
                         scene_toolkit: 3D assets -> simulator-ready USD
 
-                          mesh-to-usd     .obj/.glb/.gltf/.ply/.stl -> .usda/.usdc/.usdz (colors, textures, --collision-hulls)
+                          mesh-to-usd     .glb/.gltf/.obj/.fbx/.ply/.stl/.usd -> +Z up, meters .usda/.usdc/.usdz (--up/--unit/--front, colors, textures, --collision-hulls)
                           mjcf-to-usd     MuJoCo MJCF scene -> USD (mujoco.usd exporter)
                           blender-to-usd  .obj/.fbx/.glb/.dae/.blend -> USD via headless Blender (the .#blender / .#full outputs)
                           usdcat          print / convert / flatten USD layers
@@ -128,6 +134,7 @@
                     blender = pkgs.symlinkJoin { name = "scene_toolkit-blender"; paths = [ blenderToUsd pkgs.blender ]; };
                     full = pkgs.symlinkJoin { name = "scene_toolkit-full"; paths = [ default blender ]; };
                     python-env = pythonEnv;
+                    test = tests;
                 };
         in {
             packages = forAll toolsFor;
@@ -137,6 +144,7 @@
                     [ "mesh-to-usd" "mjcf-to-usd" "usdcat" "usdtree" "usdchecker" "usdzip" "coacd" "gltf-transform" "blender-to-usd" "scene-toolkit" ]
                     (name: { type = "app"; program = "${tools.${name}}/bin/${name}"; })
                 // { assimp = { type = "app"; program = "${pkgs.assimp}/bin/assimp"; }; }
+                // { test = { type = "app"; program = "${tools.test}/bin/scene-toolkit-test"; }; }
             );
             devShells = forAll (pkgs: {
                 default = pkgs.mkShell { packages = [ (toolsFor pkgs).default ]; };

@@ -14,7 +14,7 @@ With [dtk](https://github.com/jeff-hykin/dtk): `dtk scene_toolkit <command> ...`
 
 | command | what it does |
 | --- | --- |
-| `mesh-to-usd in out` | .obj/.glb/.gltf/.ply/.stl/.off -> .usda/.usdc/.usd/.usdz. Keeps the node tree, vertex colors, base colors and base color textures (UsdPreviewSurface). `--collision-hulls` adds CoACD convex hulls with `UsdPhysics.CollisionAPI` (drawn as guides), `--collision-mesh` collides with the render mesh, `--rigid-body [--mass kg]` makes it dynamic, `--z-up` turns a Y-up glTF Z-up. |
+| `mesh-to-usd in out` | .glb/.gltf/.obj/.fbx/.ply/.stl/.off/.usd* (other formats via assimp) -> .usda/.usdc/.usd/.usdz that is always **+Z up, meters** (see below). Keeps the node tree, vertex colors, base colors, metallic/roughness and base color textures (UsdPreviewSurface, one Material per source material named after it, under `<root>/Looks`; each texture written once in its original format). `--collision-hulls` adds CoACD convex hulls with `UsdPhysics.CollisionAPI` (drawn as guides), `--collision-mesh` collides with the render mesh, `--rigid-body [--mass kg]` makes it dynamic. |
 | `mjcf-to-usd in.xml out.usda` | MuJoCo's own USD exporter (`mujoco.usd`): what MuJoCo renders (geoms, materials, textures, lights, cameras) at qpos0, a `--keyframe`, or after `--steps`; `--frames N` records an animation. No physics schemas. |
 | `blender-to-usd in out` | headless Blender: .obj/.fbx/.glb/.gltf/.ply/.stl/.dae/.blend -> USD with materials and textures. In the `blender` / `full` packages only. `BLENDER=/path/to/blender` uses another Blender. |
 | `usdcat` | print a layer, or convert/flatten it (`-o out.usdc`, `--flatten`) |
@@ -28,6 +28,26 @@ With [dtk](https://github.com/jeff-hykin/dtk): `dtk scene_toolkit <command> ...`
 
 Every command takes `--help` (`assimp help`).
 
+### mesh-to-usd: up axis and units
+
+The output always has `upAxis = "Z"`, `metersPerUnit = 1`, converted from the input's own convention:
+
+| input | taken as |
+| --- | --- |
+| .glb / .gltf | +Y up, meters (the glTF spec): turned +90 deg about X, so glTF's front (+Z) ends up -Y |
+| .obj | +Y up, meters (the usual convention; OBJ records none) |
+| .fbx | its GlobalSettings: assimp applies the up axis, mesh-to-usd the UnitScaleFactor (Blender's default FBX is centimeters) |
+| .ply / .stl / .off | +Z up, meters (they record nothing) |
+| .usd / .usda / .usdc / .usdz | its own `upAxis` and `metersPerUnit` |
+
+Overrides for files that are wrong about themselves: `--up y|z|x|-y|...` (the file's real up axis), `--unit m|cm|mm|in|ft|<meters per unit>`.
+`--front +z` (the file's front axis, in its own axes) also turns the model about Z to face +X. The correction sits on the
+default prim's children, so a scene that references the file and sets its own transform on the reference keeps it.
+
+Tests: `nix run .#test` (`tests/test_mesh_to_usd.py`: a tall-in-Y glb/obj, a Y-up centimeter USD and Blender-made FBX
+files all come out tall in Z; materials survive a reference to the default prim; material and texture counts match the
+source).
+
 ## How it is built
 
 - Python tools run in a uv environment made from `uv.lock` on first use, kept in
@@ -39,7 +59,7 @@ Every command takes `--help` (`assimp help`).
   (`python/usd_tools.py`).
 - assimp and Blender come from nixpkgs; gltf-transform is fetched from npm by deno on first use.
 - nixpkgs builds Blender without USD on macOS. There `blender-to-usd` has Blender export a .glb
-  (materials and textures included) and hands it to `mesh-to-usd --z-up`. To use Blender's own USD
+  (materials and textures included) and hands it to `mesh-to-usd`. To use Blender's own USD
   exporter on a Mac, point `BLENDER` at the official app:
   `BLENDER=/Applications/Blender.app/Contents/MacOS/Blender blender-to-usd in.fbx out.usda`.
   On linux the nixpkgs Blender has USD and its exporter is used directly.
