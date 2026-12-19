@@ -181,11 +181,49 @@ def test_materials_and_textures(work):
     assert_bindings_survive_reference(out, "materials")
 
 
-def test_real_library_car(work):
-    """a downloaded car (88 meshes, 16 materials, 15 textures) keeps its counts; skipped where it is not cached"""
-    glb = os.path.expanduser("~/.cache/recording2sim/assets/car_sedan_2/model.glb")
-    if not os.path.exists(glb):
-        return "skipped (no ~/.cache/recording2sim/assets/car_sedan_2/model.glb)"
+def test_default_and_texture_only_materials(work):
+    """a material with no factors at all (glTF default: white, metallic 1, roughness 1) and one with only a texture are
+    both written, named as in the glTF, and every mesh is bound, with or without texture coordinates"""
+    buffer = io.BytesIO()
+    Image.fromarray(np.full((8, 8, 3), 90, np.uint8)).save(buffer, "PNG")
+    plain = trimesh.visual.material.PBRMaterial(name="Body")
+    textured = trimesh.visual.material.PBRMaterial(name="Decal", baseColorTexture=Image.open(io.BytesIO(buffer.getvalue())))
+    scene = trimesh.Scene()
+    for index, (material, with_uv) in enumerate([(plain, False), (plain, True), (textured, True), (textured, False)]):
+        part = trimesh.creation.box(extents=(0.3, 0.3, 0.3))
+        part.apply_translation((index, 0.15, 0))
+        uv = np.random.default_rng(index).random((len(part.vertices), 2)) if with_uv else None
+        part.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)
+        scene.add_geometry(part, node_name=f"part_{index}", geom_name=f"part_{index}")
+    glb = os.path.join(work, "defaults.glb")
+    scene.export(glb)
+    out = os.path.join(work, "defaults.usda")
+    convert(glb, out, "--root", "model")
+    stage = Usd.Stage.Open(out)
+    materials = {prim.GetName(): prim for prim in stage.Traverse() if prim.IsA(UsdShade.Material)}
+    assert sorted(materials) == ["Body", "Decal"], f"materials {sorted(materials)}, expected Body and Decal"
+    surface = UsdShade.Shader(materials["Body"].GetChild("PreviewSurface"))
+    assert tuple(surface.GetInput("diffuseColor").Get()) == (1, 1, 1), "default base color is not white"
+    assert surface.GetInput("metallic").Get() == 1 and surface.GetInput("roughness").Get() == 1, "glTF default metallic/roughness are 1"
+    meshes = [prim for prim in stage.Traverse() if prim.IsA(UsdGeom.Mesh)]
+    unbound = [str(p.GetPath()) for p in meshes if not UsdShade.MaterialBindingAPI(p).ComputeBoundMaterial()[0]]
+    assert len(meshes) == 4 and not unbound, f"unbound meshes {unbound}"
+
+
+def test_real_library_cars(work):
+    """downloaded cars keep their material/texture counts and every mesh bound (car_sedan_2: 88 meshes, 16 materials,
+    15 textures; car_suv and car_hatch: body paint with glTF default factors); skipped where not cached"""
+    notes = []
+    for name in ("car_sedan_2", "car_suv", "car_hatch"):
+        glb = os.path.expanduser(f"~/.cache/recording2sim/assets/{name}/model.glb")
+        if not os.path.exists(glb):
+            notes.append(f"{name} skipped (not cached)")
+            continue
+        check_car(glb, os.path.join(work, name))
+    return "; ".join(notes)
+
+
+def check_car(glb, work):
     scene = trimesh.load(glb, force="scene", process=False)
     source_materials = {id(m.visual.material): m.visual.material for m in scene.geometry.values() if getattr(m.visual, "material", None) is not None}
     source_images = {id(m.baseColorTexture) for m in source_materials.values() if getattr(m, "baseColorTexture", None) is not None}
@@ -195,8 +233,11 @@ def test_real_library_car(work):
     stage = Usd.Stage.Open(out)
     materials = [prim for prim in stage.Traverse() if prim.IsA(UsdShade.Material)]
     assert len(materials) == len(source_materials), f"car: {len(materials)} materials for {len(source_materials)} source materials"
+    meshes = [prim for prim in stage.Traverse() if prim.IsA(UsdGeom.Mesh)]
+    assert all(UsdShade.MaterialBindingAPI(p).ComputeBoundMaterial()[0] for p in meshes), "car: a mesh is unbound"
     assert {p.GetCustomDataByKey("sourceName") for p in materials} == {m.name for m in source_materials.values()}, "car: material names changed"
-    textures = os.listdir(os.path.join(work, "car", "model_textures"))
+    texture_dir = os.path.join(work, "car", "model_textures")
+    textures = os.listdir(texture_dir) if os.path.isdir(texture_dir) else []
     assert len(textures) == len(source_images), f"car: {len(textures)} texture files for {len(source_images)} source images"
     lo, hi = bounds(out)
     size = hi - lo

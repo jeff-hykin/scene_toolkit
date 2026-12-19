@@ -178,12 +178,15 @@ def material_info(material):
     if material is None:
         return None, None, None, None
     if hasattr(material, "baseColorFactor") or hasattr(material, "baseColorTexture"):
+        # glTF's defaults where a factor is absent: base color white, metallic 1, roughness 1
         factor = getattr(material, "baseColorFactor", None)
+        metallic = getattr(material, "metallicFactor", None)
+        roughness = getattr(material, "roughnessFactor", None)
         return (
-            rgba_of(factor) if factor is not None else None,
+            rgba_of(factor) if factor is not None else np.array([1.0, 1.0, 1.0, 1.0]),
             getattr(material, "baseColorTexture", None),
-            getattr(material, "metallicFactor", None),
-            getattr(material, "roughnessFactor", None),
+            1.0 if metallic is None else metallic,
+            1.0 if roughness is None else roughness,
         )
     # SimpleMaterial (obj/mtl)
     diffuse = getattr(material, "diffuse", None)
@@ -222,15 +225,16 @@ class Writer:
         self.textures[id(image)] = f"./{os.path.basename(self.texture_dir)}/{name}"
         return self.textures[id(image)]
 
-    def material(self, source, has_uv):
-        key = (id(source), has_uv)
+    def material(self, source):
+        key = id(source)
         if key in self.materials:
             return self.materials[key]
         base_rgba, image, metallic, roughness = material_info(source)
-        use_texture = image is not None and has_uv
-        if base_rgba is None and not use_texture:
+        use_texture = image is not None
+        if source is None:
             self.materials[key] = None
             return None
+        # every source material is written (and bound), even one that only has defaults
         if base_rgba is None:
             base_rgba = np.array([1.0, 1.0, 1.0, 1.0])
         source_name = getattr(source, "name", None) or "material"
@@ -292,15 +296,19 @@ class Writer:
 
         uv = getattr(visual, "uv", None)
         has_uv = uv is not None and len(uv) == len(vertices)
-        found = self.material(getattr(visual, "material", None), has_uv)
+        found = self.material(getattr(visual, "material", None))
         if found is None:
             return usd_mesh
         material, base_rgba = found
         usd_mesh.CreateDisplayColorPrimvar(UsdGeom.Tokens.constant).Set([Gf.Vec3f(*map(float, base_rgba[:3]))])
+        primvars = UsdGeom.PrimvarsAPI(usd_mesh)
         if has_uv:
-            UsdGeom.PrimvarsAPI(usd_mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex).Set(
+            primvars.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex).Set(
                 Vt.Vec2fArray.FromNumpy(np.asarray(uv, dtype=np.float32))
             )
+        else:
+            # a mesh without texture coordinates on a textured material reads (0, 0), as glTF viewers do
+            primvars.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.constant).Set([Gf.Vec2f(0, 0)])
         UsdShade.MaterialBindingAPI.Apply(usd_mesh.GetPrim()).Bind(material)
         return usd_mesh
 
