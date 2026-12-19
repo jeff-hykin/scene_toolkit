@@ -205,6 +205,7 @@ class Writer:
         self.textures = {}  # id(PIL image) -> relative path
         self.texture_names = set()
         self.keep_alive = []  # source objects whose ids are keys above
+        self.turned = 0  # triangles turned to face the way their normals do
 
     def texture_file(self, image, hint):
         known = self.textures.get(id(image))
@@ -269,15 +270,17 @@ class Writer:
         self.materials[key] = (material, base_rgba)
         return self.materials[key]
 
-    def mesh(self, path, mesh):
+    def mesh(self, path, mesh, mirrored=False, fix_winding=True):
         usd_mesh = UsdGeom.Mesh.Define(self.stage, path)
-        vertices = np.asarray(mesh.vertices, dtype=np.float32)
-        faces = np.asarray(mesh.faces, dtype=np.int32)
+        vertices, faces, normals, turned = prepared(mesh, mirrored, fix_winding)
+        self.turned += turned
+        vertices = vertices.astype(np.float32)
+        faces = faces.astype(np.int32)
         usd_mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(vertices))
         usd_mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(faces), 3, dtype=np.int32)))
         usd_mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(faces.reshape(-1)))
         usd_mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-        usd_mesh.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(np.asarray(mesh.vertex_normals, dtype=np.float32)))
+        usd_mesh.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(normals.astype(np.float32)))
         usd_mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
         lo, hi = vertices.min(axis=0), vertices.max(axis=0)
         usd_mesh.CreateExtentAttr([Gf.Vec3f(*map(float, lo)), Gf.Vec3f(*map(float, hi))])
@@ -311,6 +314,32 @@ class Writer:
             primvars.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.constant).Set([Gf.Vec2f(0, 0)])
         UsdShade.MaterialBindingAPI.Apply(usd_mesh.GetPrim()).Bind(material)
         return usd_mesh
+
+
+MIRROR = np.diag([-1.0, 1.0, 1.0, 1.0])
+
+
+def prepared(mesh, mirrored, fix_winding):
+    """(vertices, faces, normals, triangles turned) for writing: mirrored in x where a mirroring transform above it
+    was taken out (so no transform in the output flips handedness), and each triangle whose authored normals all
+    point against its winding turned round (the normals carry the shading the model was made with)"""
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    normals = np.asarray(mesh.vertex_normals, dtype=np.float64)
+    if mirrored:
+        vertices = vertices * [-1.0, 1.0, 1.0]
+        normals = normals * [-1.0, 1.0, 1.0]
+        faces = faces[:, ::-1]
+    turned = 0
+    if fix_winding and len(faces):
+        triangles = vertices[faces]
+        face_normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        against = (np.einsum("fcj,fj->fc", normals[faces], face_normals) < 0).all(axis=1)
+        turned = int(against.sum())
+        if turned:
+            faces = faces.copy()
+            faces[against] = faces[against][:, ::-1]
+    return vertices, faces, normals, turned
 
 
 def write_hulls(stage, parent_path, mesh, threshold, max_hulls, used):
@@ -419,6 +448,7 @@ def main():
     parser.add_argument("--collision-mesh", action="store_true", help="collide with each render mesh directly (convexDecomposition approximation)")
     parser.add_argument("--threshold", type=float, default=0.05, help="CoACD concavity threshold, 0.01 fine .. 1 coarse (default 0.05)")
     parser.add_argument("--max-hulls", type=int, default=-1, help="CoACD max hulls per mesh, -1 = no limit")
+    parser.add_argument("--keep-winding", action="store_true", help="leave triangles whose authored normals all point against their winding as they are (default: turn them round)")
     parser.add_argument("--rigid-body", action="store_true", help="apply RigidBodyAPI + MassAPI to the root (a dynamic object)")
     parser.add_argument("--mass", type=float, help="mass in kg for --rigid-body (default: let the simulator use density)")
     # older spellings: --z-up meant a +Y up source, --meters-per-unit the source's unit
@@ -476,6 +506,7 @@ def main():
         root_path = root.GetPath()
 
         hull_count = 0
+        turned = 0
         if source_extension in USD_EXTENSIONS:
             if args.collision_hulls or args.collision_mesh:
                 parser.error("--collision-hulls/--collision-mesh take a mesh input, not USD")
@@ -491,13 +522,21 @@ def main():
             graph = scene.graph
             mesh_count = 0
 
-            def walk(node, parent_path, top):
+            def walk(node, parent_path, top, mirrored):
                 nonlocal hull_count, mesh_count
                 for child in graph.transforms.children.get(node, []):
                     matrix, geometry_name = graph.get(frame_to=child, frame_from=node)
                     if top:
                         # the up/unit/front correction, on the default prim's children
                         matrix = correction @ matrix
+                    # a transform that mirrors is written without its mirror (x negated below it instead), so no
+                    # transform in the output flips handedness: not every consumer flips the winding for one
+                    if mirrored:
+                        matrix = MIRROR @ matrix @ MIRROR
+                    child_mirrored = mirrored
+                    if np.linalg.det(matrix[:3, :3]) < 0:
+                        matrix = matrix @ MIRROR
+                        child_mirrored = not mirrored
                     names = used_prims.setdefault(parent_path, set())
                     xform = UsdGeom.Xform.Define(stage, f"{parent_path}/{safe_name(child, names)}")
                     if not np.allclose(matrix, np.eye(4)):
@@ -507,7 +546,10 @@ def main():
                     if geometry_name is not None and geometry_name in scene.geometry:
                         mesh = scene.geometry[geometry_name]
                         if isinstance(mesh, trimesh.Trimesh) and len(mesh.faces) > 0:
-                            usd_mesh = writer.mesh(f"{xform_path}/{safe_name(geometry_name, child_names)}", mesh)
+                            usd_mesh = writer.mesh(f"{xform_path}/{safe_name(geometry_name, child_names)}", mesh, child_mirrored, not args.keep_winding)
+                            if child_mirrored and args.collision_hulls:
+                                mesh = mesh.copy()
+                                mesh.apply_transform(MIRROR)
                             mesh_count += 1
                             if args.collision_mesh:
                                 UsdPhysics.CollisionAPI.Apply(usd_mesh.GetPrim())
@@ -516,9 +558,10 @@ def main():
                                 )
                             if args.collision_hulls:
                                 hull_count += write_hulls(stage, xform_path, mesh, args.threshold, args.max_hulls, child_names)
-                    walk(child, xform_path, False)
+                    walk(child, xform_path, False, child_mirrored)
 
-            walk(graph.base_frame, str(root_path), True)
+            walk(graph.base_frame, str(root_path), True, False)
+            turned = writer.turned
 
         if args.rigid_body:
             UsdPhysics.RigidBodyAPI.Apply(root.GetPrim())
@@ -542,7 +585,8 @@ def main():
 
     extra = f", {hull_count} collision hulls" if args.collision_hulls else ""
     front = f", front {args.front} -> +X" if args.front else ""
-    print(f"mesh-to-usd: wrote {args.output} ({mesh_count} meshes{extra}); source {why} -> Z up, meters{front}")
+    turned_note = f", {turned:,} triangles turned to match their normals" if turned else ""
+    print(f"mesh-to-usd: wrote {args.output} ({mesh_count} meshes{extra}{turned_note}); source {why} -> Z up, meters{front}")
     return 0
 
 

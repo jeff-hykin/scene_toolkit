@@ -247,6 +247,78 @@ def check_car(glb, work):
     assert_bindings_survive_reference(out, "car")
 
 
+def normals_against_winding(path):
+    """(triangles whose vertex normals all point against the face, triangles, transforms that mirror), in world
+    space, with USD's rule that a mirroring transform flips the winding"""
+    stage = Usd.Stage.Open(path)
+    cache = UsdGeom.XformCache()
+    bad = total = mirrors = 0
+    for prim in stage.Traverse():
+        if prim.IsA(UsdGeom.Xformable) and np.linalg.det(np.array(UsdGeom.Xformable(prim).GetLocalTransformation())[:3, :3]) < 0:
+            mirrors += 1
+        if not prim.IsA(UsdGeom.Mesh) or UsdGeom.Imageable(prim).ComputePurpose() == UsdGeom.Tokens.guide:
+            continue
+        mesh = UsdGeom.Mesh(prim)
+        normals = mesh.GetNormalsAttr().Get()
+        if normals is None:
+            continue
+        matrix = np.array(cache.GetLocalToWorldTransform(prim)).T[:3, :3]
+        points = np.array(mesh.GetPointsAttr().Get()) @ matrix.T
+        faces = np.array(mesh.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)
+        world_normals = np.array(normals) @ np.linalg.inv(matrix)  # n' = M^-T n, as rows
+        face_normals = np.cross(points[faces[:, 1]] - points[faces[:, 0]], points[faces[:, 2]] - points[faces[:, 0]])
+        if np.linalg.det(matrix) < 0:
+            face_normals = -face_normals
+        bad += int((np.einsum("fcj,fj->fc", world_normals[faces], face_normals) < 0).all(axis=1).sum())
+        total += len(faces)
+    return bad, total, mirrors
+
+
+def outward_box(extents, at):
+    box = trimesh.creation.box(extents=extents)
+    box.apply_translation(at)
+    box.vertex_normals  # computed from the outward winding, then carried as authored normals
+    return box
+
+
+def test_mirrored_nodes_and_inverted_winding(work):
+    """a part under a mirroring node (a car's other side) and a part whose winding is inside out against its normals
+    both come out with every triangle facing the way its normals do, and no transform that mirrors"""
+    scene = trimesh.Scene()
+    scene.add_geometry(outward_box((0.4, 0.2, 0.3), (0.5, 0.15, 0)), node_name="left", geom_name="left")
+    mirror = np.diag([1.0, 1.0, -1.0, 1.0])
+    scene.add_geometry(outward_box((0.4, 0.2, 0.3), (0.5, 0.15, 0.5)), node_name="right", geom_name="right", transform=mirror)
+    inside_out = outward_box((0.2, 0.2, 0.2), (-0.5, 0.1, 0))
+    normals = inside_out.vertex_normals.copy()
+    inside_out = trimesh.Trimesh(inside_out.vertices, inside_out.faces[:, ::-1], vertex_normals=normals, process=False)
+    scene.add_geometry(inside_out, node_name="inside_out", geom_name="inside_out")
+    glb = os.path.join(work, "mirrored.glb")
+    scene.export(glb)
+    out = os.path.join(work, "mirrored.usda")
+    convert(glb, out)
+    bad, total, mirrors = normals_against_winding(out)
+    assert mirrors == 0, f"{mirrors} transforms still mirror"
+    assert bad == 0, f"{bad} of {total} triangles face against their normals"
+    lo, hi = bounds(out)
+    assert np.allclose(hi - lo, [1.3, 0.8, 0.25], atol=1e-3), f"mirrored part moved: size {np.round(hi - lo, 3)}"
+    # --keep-winding leaves the inside-out part as it came
+    out = os.path.join(work, "kept.usda")
+    convert(glb, out, "--keep-winding")
+    bad, total, _ = normals_against_winding(out)
+    assert bad == 12, f"--keep-winding: {bad} triangles against their normals, expected the inside-out box's 12"
+
+
+def test_real_car_normals(work):
+    """car_pickup ships 41k of 149k triangles wound against their own normals: none are left"""
+    glb = os.path.expanduser("~/.cache/recording2sim/assets/car_pickup/model.glb")
+    if not os.path.exists(glb):
+        return "skipped (no car_pickup in the cache)"
+    out = os.path.join(work, "pickup.usda")
+    convert(glb, out, "--root", "model")
+    bad, total, mirrors = normals_against_winding(out)
+    assert bad == 0 and mirrors == 0, f"car_pickup: {bad} of {total} triangles against their normals, {mirrors} mirroring transforms"
+
+
 def test_fbx(work):
     """Blender-made FBX files of a 0.2 x 0.4 x 1.0 box (Blender's X, Y, Z): Y up and Z up in centimeters, Y up in meters"""
     for name in ("tall_y_up.fbx", "tall_z_up.fbx", "tall_meters.fbx"):
@@ -332,6 +404,8 @@ def test_render_preview(work):
     render(source, os.path.join(work, "red.png"), "--variant", "lod=small", "--primvar", "body_color=0.9,0.05,0.05", "--no-marker")
     red = redness(os.path.join(work, "red.png"))
     assert plain < 10 and red > 60, f"primvar recolor: red-green {plain:.0f} without, {red:.0f} with body_color red"
+    middle = np.asarray(Image.open(os.path.join(work, "small.png")).convert("RGB"), float)[30:66, 30:66]
+    assert middle.mean() > 60, f"without --primvar the body is dark ({middle.mean():.0f}): the reader's grey fallback was not used"
 
     # a lod variant referencing another asset's model: the caption credits that asset's meta.json, not the model's
     for folder, author in (("main", "main author"), ("shared_low", "low author")):

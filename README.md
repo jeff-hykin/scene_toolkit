@@ -43,7 +43,10 @@ The output always has `upAxis = "Z"`, `metersPerUnit = 1`, converted from the in
 | .usd / .usda / .usdc / .usdz | its own `upAxis` and `metersPerUnit` |
 
 Overrides for files that are wrong about themselves: `--up y|z|x|-y|...` (the file's real up axis), `--unit m|cm|mm|in|ft|<meters per unit>`.
-`--front +z` (the file's front axis, in its own axes) also turns the model about Z to face +X. The correction sits on the
+`--front +z` (the file's front axis, in its own axes) also turns the model about Z to face +X. A node that mirrors (a
+car's other side) is written without its mirror, its geometry mirrored instead, so no transform in the output flips
+handedness (not every consumer flips the winding for one); and a triangle whose authored normals all point against its
+winding is turned round to face the way they do (`--keep-winding` leaves it). The correction sits on the
 default prim's children, so a scene that references the file and sets its own transform on the reference keeps it.
 
 ### render-preview: what it shows
