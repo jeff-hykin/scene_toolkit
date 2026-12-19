@@ -51,17 +51,20 @@ def open_stage(path, variants, primvars):
         raise RuntimeError(f"{path} has no prims")
     stage.SetEditTarget(stage.GetSessionLayer())
     for name, value in variants:
+        offered = set()
         found = False
-        # a variant set anywhere under the default prim (selected top down, so nested sets appear as they are chosen)
+        # every variant set of that name under the default prim that has the variant (top down, so nested sets appear
+        # as they are chosen); a nested asset's own set without it keeps its selection
         for prim in Usd.PrimRange(root):
             sets = prim.GetVariantSets()
             if sets.HasVariantSet(name):
-                if value not in sets.GetVariantSet(name).GetVariantNames():
-                    raise RuntimeError(f"variant set {name} on {prim.GetPath()} has no {value} (has {sets.GetVariantSet(name).GetVariantNames()})")
-                sets.GetVariantSet(name).SetVariantSelection(value)
-                found = True
+                names = sets.GetVariantSet(name).GetVariantNames()
+                offered.update(names)
+                if value in names:
+                    sets.GetVariantSet(name).SetVariantSelection(value)
+                    found = True
         if not found:
-            raise RuntimeError(f"no variant set {name} in {path}")
+            raise RuntimeError(f"no variant {name}={value} in {path}" + (f" (offered: {', '.join(sorted(offered))})" if offered else ""))
     for name, value in primvars:
         type_name = Sdf.ValueTypeNames.Float if isinstance(value, float) else Sdf.ValueTypeNames.Float3 if len(value) == 3 else Sdf.ValueTypeNames.Float4
         UsdGeom.PrimvarsAPI(root).CreatePrimvar(name, type_name, UsdGeom.Tokens.constant).Set(value)
@@ -160,6 +163,7 @@ def bake(stage, root):
     images = {}
     groups = {}
     triangles = 0
+    sources = {}  # folder of the layer that authors a mesh's points -> its triangles (whose meta.json to credit)
     for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
         if not prim.IsA(UsdGeom.Mesh):
             continue
@@ -187,6 +191,10 @@ def bake(stage, root):
         key = (rgb, texture, round(metallic, 3), round(roughness, 3), round(opacity, 3))
         groups.setdefault(key, []).append((vertices, uv))
         triangles += len(corners)
+        stack = mesh.GetPointsAttr().GetPropertyStack(Usd.TimeCode.Default())
+        if stack and stack[0].layer.realPath:
+            folder = os.path.dirname(stack[0].layer.realPath)
+            sources[folder] = sources.get(folder, 0) + len(corners)
     scene = trimesh.Scene()
     for index, ((rgb, texture, metallic, roughness, opacity), pieces) in enumerate(groups.items()):
         vertices = np.vstack([v for v, _ in pieces])
@@ -204,7 +212,7 @@ def bake(stage, root):
         )
         uv = np.vstack([u for _, u in pieces]) if texture else None
         scene.add_geometry(trimesh.Trimesh(vertices, faces, visual=trimesh.visual.TextureVisuals(uv=uv, material=material), process=False), geom_name=f"g{index}")
-    return scene, triangles
+    return scene, triangles, sources
 
 
 def to_usd(path, work_dir):
@@ -244,7 +252,7 @@ def main():
     work = tempfile.mkdtemp(prefix="render_preview_")
     try:
         stage, root = open_stage(to_usd(args.model, work), variants, primvars)
-        scene, triangles = bake(stage, root)
+        scene, triangles, sources = bake(stage, root)
         if triangles == 0:
             raise RuntimeError(f"no visible meshes in {args.model}")
         lo, hi = scene.bounds
@@ -277,7 +285,12 @@ def main():
     info = {"name": os.path.basename(os.path.dirname(os.path.abspath(args.model))) if os.path.basename(args.model).startswith("model") else os.path.splitext(os.path.basename(args.model))[0],
             "model": os.path.abspath(args.model), "triangles": int(triangles), "size_m": [round(float(v), 3) for v in hi - lo],
             "views": views, "variants": dict(variants), "primvars": {k: v for k, v in primvars}}
-    meta_path = os.path.join(os.path.dirname(os.path.abspath(args.model)), "meta.json")
+    # credit the asset whose geometry is shown (a lod variant can reference another asset's model): the meta.json
+    # beside the layer authoring most of the rendered triangles, else beside the model
+    folders = sorted(sources, key=sources.get, reverse=True) + [os.path.dirname(os.path.abspath(args.model))]
+    meta_path = next((os.path.join(f, "meta.json") for f in folders if os.path.exists(os.path.join(f, "meta.json"))), "")
+    if os.path.realpath(os.path.dirname(meta_path) or ".") != os.path.realpath(os.path.dirname(os.path.abspath(args.model))):
+        info["geometry_from"] = os.path.basename(os.path.dirname(meta_path))
     if os.path.exists(meta_path):
         try:
             meta = json.load(open(meta_path))

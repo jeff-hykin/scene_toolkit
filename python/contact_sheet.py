@@ -37,6 +37,8 @@ def caption_of(image_path):
                 pass
     name = info.get("name") or os.path.splitext(os.path.basename(image_path))[0]
     first = name
+    if info.get("geometry_from"):
+        first += f" ({info['geometry_from']})"
     if info.get("triangles"):
         first += f"  {info['triangles']:,} tris"
     lines = [first]

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -331,6 +332,32 @@ def test_render_preview(work):
     render(source, os.path.join(work, "red.png"), "--variant", "lod=small", "--primvar", "body_color=0.9,0.05,0.05", "--no-marker")
     red = redness(os.path.join(work, "red.png"))
     assert plain < 10 and red > 60, f"primvar recolor: red-green {plain:.0f} without, {red:.0f} with body_color red"
+
+    # a lod variant referencing another asset's model: the caption credits that asset's meta.json, not the model's
+    for folder, author in (("main", "main author"), ("shared_low", "low author")):
+        os.makedirs(os.path.join(work, folder))
+        json.dump({"license": "CC0", "author": author}, open(os.path.join(work, folder, "meta.json"), "w"))
+    low_model = os.path.join(work, "shared_low", "model.usda")
+    shutil.copy(source, low_model)
+    main = os.path.join(work, "main", "model.usda")
+    stage = Usd.Stage.CreateNew(main)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    model = UsdGeom.Xform.Define(stage, "/model")
+    stage.SetDefaultPrim(model.GetPrim())
+    lod = model.GetPrim().GetVariantSets().AddVariantSet("lod")
+    lod.AddVariant("high")
+    lod.AddVariant("low")
+    # as the library does: each variant references its model on a child prim
+    for name, reference in (("high", "../painted.usda"), ("low", "../shared_low/model.usda")):
+        lod.SetVariantSelection(name)
+        with lod.GetVariantEditContext():
+            stage.DefinePrim(f"/model/{name}", "Xform").GetReferences().AddReference(reference)
+    lod.SetVariantSelection("high")
+    stage.GetRootLayer().Save()
+    info = render(main, os.path.join(work, "credit_low.png"), "--variant", "lod=low")
+    assert info.get("author") == "low author", f"lod=low credited {info.get('author')}, not the referenced asset's author"
+    info = render(main, os.path.join(work, "credit_high.png"), "--variant", "lod=high")
+    assert info.get("author") == "main author", f"lod=high credited {info.get('author')}, not the model's own author"
 
     out = os.path.join(work, "sheet.jpg")
     result = subprocess.run([*CONTACT_SHEET, "-o", out, "--row", "renders", os.path.join(work, "small.png"), os.path.join(work, "red.png"), "--row", os.path.join(work, "tall.png") + "::tall"], capture_output=True, text=True)
