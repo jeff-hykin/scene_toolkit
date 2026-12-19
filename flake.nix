@@ -55,6 +55,8 @@
                     # the mesh-to-usd tests (tests/), against this flake's mesh-to-usd
                     tests = pkgs.writeShellScriptBin "scene-toolkit-test" ''
                         export MESH_TO_USD="${pyTool "mesh-to-usd" "mesh_to_usd.py"}/bin/mesh-to-usd"
+                        export RENDER_PREVIEW="${pyTool "render-preview" "render_preview.py"}/bin/render-preview"
+                        export CONTACT_SHEET="${pyTool "contact-sheet" "contact_sheet.py"}/bin/contact-sheet"
                         exec ${pythonEnv}/bin/scene-toolkit-python "${./tests}/test_mesh_to_usd.py" "$@"
                     '';
                     usdTool = name: pkgs.writeShellScriptBin name ''
@@ -96,12 +98,14 @@
                             ${pyTool "mesh-to-usd" "mesh_to_usd.py"}/bin/mesh-to-usd "$SCENE_TOOLKIT_FALLBACK_GLB" "''${positional[1]}"
                         fi
                     '';
-                    toolNames = [ "mesh-to-usd" "mjcf-to-usd" "usdcat" "usdtree" "usdchecker" "usdzip" "coacd" "gltf-transform" "assimp" ];
+                    toolNames = [ "mesh-to-usd" "render-preview" "contact-sheet" "mjcf-to-usd" "usdcat" "usdtree" "usdchecker" "usdzip" "coacd" "gltf-transform" "assimp" ];
                     index = pkgs.writeShellScriptBin "scene-toolkit" ''
                         cat <<'EOF'
                         scene_toolkit: 3D assets -> simulator-ready USD
 
                           mesh-to-usd     .glb/.gltf/.obj/.fbx/.ply/.stl/.usd -> +Z up, meters .usda/.usdc/.usdz (--up/--unit/--front, colors, textures, --collision-hulls)
+                          render-preview  model -> .png/.jpg in headless Blender (checker floor, +X arrow, --views, --variant, --primvar)
+                          contact-sheet   grid of images with captions (name, tris, license from render-preview's .json)
                           mjcf-to-usd     MuJoCo MJCF scene -> USD (mujoco.usd exporter)
                           blender-to-usd  .obj/.fbx/.glb/.dae/.blend -> USD via headless Blender (the .#blender / .#full outputs)
                           usdcat          print / convert / flatten USD layers
@@ -118,6 +122,8 @@
                 in rec {
                     mesh-to-usd = pyTool "mesh-to-usd" "mesh_to_usd.py";
                     mjcf-to-usd = pyTool "mjcf-to-usd" "mjcf_to_usd.py";
+                    render-preview = pyTool "render-preview" "render_preview.py";
+                    contact-sheet = pyTool "contact-sheet" "contact_sheet.py";
                     usdcat = usdTool "usdcat";
                     usdtree = usdTool "usdtree";
                     usdchecker = usdTool "usdchecker";
@@ -129,7 +135,7 @@
                     scene-toolkit = index;
                     default = pkgs.symlinkJoin {
                         name = "scene_toolkit";
-                        paths = [ index mesh-to-usd mjcf-to-usd usdcat usdtree usdchecker usdzip coacd gltf-transform pkgs.assimp ];
+                        paths = [ index mesh-to-usd render-preview contact-sheet mjcf-to-usd usdcat usdtree usdchecker usdzip coacd gltf-transform pkgs.assimp ];
                     };
                     blender = pkgs.symlinkJoin { name = "scene_toolkit-blender"; paths = [ blenderToUsd pkgs.blender ]; };
                     full = pkgs.symlinkJoin { name = "scene_toolkit-full"; paths = [ default blender ]; };
@@ -141,7 +147,7 @@
             apps = forAll (pkgs:
                 let tools = toolsFor pkgs; in
                 nixpkgs.lib.genAttrs
-                    [ "mesh-to-usd" "mjcf-to-usd" "usdcat" "usdtree" "usdchecker" "usdzip" "coacd" "gltf-transform" "blender-to-usd" "scene-toolkit" ]
+                    [ "mesh-to-usd" "render-preview" "contact-sheet" "mjcf-to-usd" "usdcat" "usdtree" "usdchecker" "usdzip" "coacd" "gltf-transform" "blender-to-usd" "scene-toolkit" ]
                     (name: { type = "app"; program = "${tools.${name}}/bin/${name}"; })
                 // { assimp = { type = "app"; program = "${pkgs.assimp}/bin/assimp"; }; }
                 // { test = { type = "app"; program = "${tools.test}/bin/scene-toolkit-test"; }; }

@@ -15,6 +15,8 @@ With [dtk](https://github.com/jeff-hykin/dtk): `dtk scene_toolkit <command> ...`
 | command | what it does |
 | --- | --- |
 | `mesh-to-usd in out` | .glb/.gltf/.obj/.fbx/.ply/.stl/.off/.usd* (other formats via assimp) -> .usda/.usdc/.usd/.usdz that is always **+Z up, meters** (see below). Keeps the node tree, vertex colors, base colors, metallic/roughness and base color textures (UsdPreviewSurface, one Material per source material named after it, under `<root>/Looks`; each texture written once in its original format). `--collision-hulls` adds CoACD convex hulls with `UsdPhysics.CollisionAPI` (drawn as guides), `--collision-mesh` collides with the render mesh, `--rigid-body [--mass kg]` makes it dynamic. |
+| `render-preview model -o out.png` | renders a model (USD, or anything mesh-to-usd reads) in headless Blender: neutral checker floor (0.5 m squares), a camera framing its box, a soft key light, a small red arrow at its +X end (the front). `--views 3q,side,top,front` side by side, `--size 512` or `640x480`, `--variant lod=low`, `--primvar body_color=0.8,0.1,0.1`, `--samples`, `--no-marker`. Also writes `out.json` (name, triangles, size, variant/primvars, license/author from a `meta.json` beside the model). Blender: `$BLENDER`, else `/Applications/Blender.app`, else `blender` on PATH. |
+| `contact-sheet -o sheet.jpg a.png b.png ...` | a grid with captions (from render-preview's `.json`, a `meta.json` beside the image, `image.png::caption`, or the file name). `--row "heading"` starts a row, `--cols`, `--cell 360`, `--title`. |
 | `mjcf-to-usd in.xml out.usda` | MuJoCo's own USD exporter (`mujoco.usd`): what MuJoCo renders (geoms, materials, textures, lights, cameras) at qpos0, a `--keyframe`, or after `--steps`; `--frames N` records an animation. No physics schemas. |
 | `blender-to-usd in out` | headless Blender: .obj/.fbx/.glb/.gltf/.ply/.stl/.dae/.blend -> USD with materials and textures. In the `blender` / `full` packages only. `BLENDER=/path/to/blender` uses another Blender. |
 | `usdcat` | print a layer, or convert/flatten it (`-o out.usdc`, `--flatten`) |
@@ -44,9 +46,18 @@ Overrides for files that are wrong about themselves: `--up y|z|x|-y|...` (the fi
 `--front +z` (the file's front axis, in its own axes) also turns the model about Z to face +X. The correction sits on the
 default prim's children, so a scene that references the file and sets its own transform on the reference keeps it.
 
+### render-preview: what it shows
+
+pxr composes the stage the way any USD consumer does (variant selections, references, instancing), and each mesh's
+UsdPreviewSurface is evaluated by following its inputs to UsdUVTexture files and to UsdPrimvarReader_* (the primvar on
+the mesh or inherited from an ancestor, e.g. `--primvar` on the default prim, else the reader's fallback). Blender only
+lights and renders the result. So a recolor appears only if the USD's own shading network carries it; nothing is
+painted in Blender, and a model whose paint is not wired to the primvar renders in its own color.
+
 Tests: `nix run .#test` (`tests/test_mesh_to_usd.py`: a tall-in-Y glb/obj, a Y-up centimeter USD and Blender-made FBX
 files all come out tall in Z; materials survive a reference to the default prim; material and texture counts match the
-source).
+source; render-preview renders a tall glb standing up, picks a variant, and recolors only through a primvar reader;
+contact-sheet tiles them; render tests skip without a Blender).
 
 ## How it is built
 

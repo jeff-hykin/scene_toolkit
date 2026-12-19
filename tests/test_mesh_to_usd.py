@@ -5,6 +5,7 @@ run: nix run .#test   (or: python tests/test_mesh_to_usd.py with trimesh + usd-c
 """
 
 import io
+import json
 import os
 import shlex
 import subprocess
@@ -259,6 +260,81 @@ def test_fbx(work):
     convert(os.path.join(FIXTURES, "tall_z_up.fbx"), out, "--up", "z")
     lo, hi = bounds(out)
     assert abs((hi - lo)[2] - 1.0) < 1e-3, f"tall_z_up.fbx --up z: size {np.round(hi - lo, 3)}"
+
+
+RENDER_PREVIEW = shlex.split(os.environ.get("RENDER_PREVIEW") or f"{shlex.quote(sys.executable)} {shlex.quote(os.path.join(HERE, '..', 'python', 'render_preview.py'))}")
+CONTACT_SHEET = shlex.split(os.environ.get("CONTACT_SHEET") or f"{shlex.quote(sys.executable)} {shlex.quote(os.path.join(HERE, '..', 'python', 'contact_sheet.py'))}")
+
+
+def have_blender():
+    import shutil
+    return any(p and os.path.exists(p) for p in (os.environ.get("BLENDER"), "/Applications/Blender.app/Contents/MacOS/Blender", shutil.which("blender")))
+
+
+def render(source, out, *flags):
+    result = subprocess.run([*RENDER_PREVIEW, source, "-o", out, "--size", "96", "--samples", "4", *flags], capture_output=True, text=True)
+    assert result.returncode == 0, f"render-preview {source} failed:\n{result.stdout}\n{result.stderr}"
+    return json.load(open(os.path.splitext(out)[0] + ".json"))
+
+
+def test_render_preview(work):
+    """a tall-in-Y glb renders standing up; a variant picks the geometry; a primvar recolors through the USD's own
+    UsdPrimvarReader (red only when set, the reader's grey fallback otherwise); contact-sheet tiles them"""
+    if not have_blender():
+        return "skipped (no Blender: set BLENDER)"
+    body, _ = tall_in_y_with_front_nub()
+    glb = os.path.join(work, "tall.glb")
+    body.export(glb)
+    info = render(glb, os.path.join(work, "tall.png"), "--views", "3q,top")
+    assert np.allclose(info["size_m"], [0.2, 0.4, 1.0], atol=1e-3), f"tall glb rendered with size {info['size_m']}"
+    assert Image.open(os.path.join(work, "tall.png")).size == (192, 96), "two 96 px views side by side"
+
+    # a model with a lod variant set (big/small box) and its paint from primvar body_color (fallback grey)
+    source = os.path.join(work, "painted.usda")
+    stage = Usd.Stage.CreateNew(source)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    model = UsdGeom.Xform.Define(stage, "/model")
+    stage.SetDefaultPrim(model.GetPrim())
+    material = UsdShade.Material.Define(stage, "/model/Looks/paint")
+    surface = UsdShade.Shader.Define(stage, "/model/Looks/paint/surface")
+    surface.CreateIdAttr("UsdPreviewSurface")
+    reader = UsdShade.Shader.Define(stage, "/model/Looks/paint/body_color")
+    reader.CreateIdAttr("UsdPrimvarReader_float3")
+    reader.CreateInput("varname", Sdf.ValueTypeNames.String).Set("body_color")
+    reader.CreateInput("fallback", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.5, 0.5, 0.5))
+    surface.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(reader.CreateOutput("result", Sdf.ValueTypeNames.Float3))
+    material.CreateSurfaceOutput().ConnectToSource(surface.ConnectableAPI(), "surface")
+    lod = model.GetPrim().GetVariantSets().AddVariantSet("lod")
+    for name, extent in (("big", 2.0), ("small", 1.0)):
+        lod.AddVariant(name)
+        lod.SetVariantSelection(name)
+        with lod.GetVariantEditContext():
+            box = trimesh.creation.box(extents=(extent, extent, extent))
+            box.apply_translation((0, 0, extent / 2))
+            mesh = UsdGeom.Mesh.Define(stage, "/model/box")
+            mesh.CreatePointsAttr([Gf.Vec3f(*map(float, p)) for p in box.vertices])
+            mesh.CreateFaceVertexCountsAttr([3] * len(box.faces))
+            mesh.CreateFaceVertexIndicesAttr([int(i) for i in box.faces.reshape(-1)])
+            UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+    lod.SetVariantSelection("big")
+    stage.GetRootLayer().Save()
+
+    def redness(path):
+        pixels = np.asarray(Image.open(path).convert("RGB"), float)
+        middle = pixels[30:66, 30:66]
+        return float((middle[..., 0] - middle[..., 1]).mean())
+
+    info = render(source, os.path.join(work, "small.png"), "--variant", "lod=small", "--no-marker")
+    assert np.allclose(info["size_m"], [1, 1, 1], atol=1e-3), f"--variant lod=small rendered size {info['size_m']}"
+    plain = redness(os.path.join(work, "small.png"))
+    render(source, os.path.join(work, "red.png"), "--variant", "lod=small", "--primvar", "body_color=0.9,0.05,0.05", "--no-marker")
+    red = redness(os.path.join(work, "red.png"))
+    assert plain < 10 and red > 60, f"primvar recolor: red-green {plain:.0f} without, {red:.0f} with body_color red"
+
+    out = os.path.join(work, "sheet.jpg")
+    result = subprocess.run([*CONTACT_SHEET, "-o", out, "--row", "renders", os.path.join(work, "small.png"), os.path.join(work, "red.png"), "--row", os.path.join(work, "tall.png") + "::tall"], capture_output=True, text=True)
+    assert result.returncode == 0 and os.path.exists(out), f"contact-sheet failed: {result.stderr}"
 
 
 def main():
