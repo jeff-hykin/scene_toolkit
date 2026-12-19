@@ -1,0 +1,15 @@
+[project]
+name = "scene_toolkit"
+version = "0.1.0"
+description = "CLI tools for turning 3D assets into simulator-ready USD"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "trimesh>=4.4",
+    "numpy",
+    "pillow",
+    "scipy",
+    "networkx",
+    "usd-core>=24.11",
+    "coacd>=1.0.5",
+    "mujoco>=3.2",
+]
