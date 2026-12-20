@@ -448,6 +448,43 @@ def test_render_preview(work):
     assert result.returncode == 0 and os.path.exists(out), f"contact-sheet failed: {result.stderr}"
 
 
+def test_alpha_mask_and_blend(work):
+    """glTF alphaMode MASK: opacity from the base color texture's alpha and opacityThreshold = alphaCutoff (leaf cards
+    are cut out, not drawn as squares); BLEND: opacity from the alpha, no threshold; OPAQUE with an RGBA texture: no
+    opacity (its alpha is ignored)"""
+    rgba = np.zeros((8, 8, 4), np.uint8)
+    rgba[..., 1] = 160
+    rgba[2:6, 2:6, 3] = 255  # a leaf in the middle of a transparent card
+    def png():
+        buffer = io.BytesIO()
+        Image.fromarray(rgba, "RGBA").save(buffer, "PNG")
+        return Image.open(io.BytesIO(buffer.getvalue()))
+    cases = {"leaf": ("MASK", 0.4), "film": ("BLEND", None), "card": ("OPAQUE", None)}
+    scene = trimesh.Scene()
+    for index, (name, (mode, cutoff)) in enumerate(cases.items()):
+        quad = trimesh.Trimesh([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], [[0, 1, 2], [0, 2, 3]], process=False)
+        quad.apply_translation((index * 1.5, 0, 0))
+        kwargs = {"alphaCutoff": cutoff} if cutoff is not None else {}
+        material = trimesh.visual.material.PBRMaterial(name=name, baseColorTexture=png(), alphaMode=mode, **kwargs)
+        quad.visual = trimesh.visual.TextureVisuals(uv=[[0, 0], [1, 0], [1, 1], [0, 1]], material=material)
+        scene.add_geometry(quad, node_name=name, geom_name=name)
+    glb = os.path.join(work, "alpha.glb")
+    scene.export(glb)
+    out = os.path.join(work, "alpha", "model.usda")
+    os.makedirs(os.path.dirname(out))
+    convert(glb, out, "--root", "model")
+    stage = Usd.Stage.Open(out)
+    surface = lambda name: UsdShade.Shader(stage.GetPrimAtPath(f"/model/Looks/{name}/PreviewSurface"))
+    leaf = surface("leaf")
+    source = leaf.GetInput("opacity").GetConnectedSources()[0][0]
+    assert source.sourceName == "a" and UsdShade.Shader(source.source.GetPrim()).GetIdAttr().Get() == "UsdUVTexture", "MASK opacity is not the texture's alpha"
+    assert abs(leaf.GetInput("opacityThreshold").Get() - 0.4) < 1e-6, "MASK opacityThreshold is not alphaCutoff"
+    film = surface("film")
+    assert film.GetInput("opacity").HasConnectedSource() and not film.GetInput("opacityThreshold"), "BLEND: opacity from alpha, no threshold"
+    card = surface("card")
+    assert not card.GetInput("opacity"), "OPAQUE ignores the texture's alpha"
+
+
 def main():
     failures = 0
     with tempfile.TemporaryDirectory(prefix="mesh_to_usd_test_") as work:

@@ -247,7 +247,18 @@ class Writer:
         shader.CreateIdAttr("UsdPreviewSurface")
         shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(float(0.6 if roughness is None else roughness))
         shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(float(0.0 if metallic is None else metallic))
-        if base_rgba[3] < 1.0:
+        # glTF alphaMode: OPAQUE ignores alpha; MASK cuts out where alpha < alphaCutoff (default 0.5: leaf cards,
+        # fences); BLEND is see-through by alpha (glass). Alpha is the base color factor's times the texture's
+        alpha_mode = str(getattr(source, "alphaMode", None) or "OPAQUE").upper()
+        textured_alpha = use_texture and (getattr(image, "mode", "") in ("RGBA", "LA", "PA") or "transparency" in getattr(image, "info", {}))
+        if alpha_mode in ("MASK", "BLEND") and (base_rgba[3] < 1.0 or textured_alpha):
+            shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(float(base_rgba[3]))
+            if alpha_mode == "MASK":
+                cutoff = getattr(source, "alphaCutoff", None)
+                shader.CreateInput("opacityThreshold", Sdf.ValueTypeNames.Float).Set(float(0.5 if cutoff is None else cutoff))
+        elif base_rgba[3] < 1.0:
+            # a translucent base color factor under OPAQUE (glTF says ignore it, but library cars ship their glass so)
+            # or from an obj/mtl diffuse: see-through as authored, as before
             shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(float(base_rgba[3]))
         material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
         if use_texture:
@@ -264,6 +275,10 @@ class Writer:
             texture.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(reader.ConnectableAPI(), "result")
             texture.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
             shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(texture.ConnectableAPI(), "rgb")
+            if shader.GetInput("opacity") and textured_alpha:
+                # the texture's alpha (times the factor's, through scale.a) drives opacity
+                texture.CreateOutput("a", Sdf.ValueTypeNames.Float)
+                shader.GetInput("opacity").ConnectToSource(texture.ConnectableAPI(), "a")
         else:
             shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*map(float, base_rgba[:3])))
         # glTF's metallicRoughnessTexture (G roughness, B metallic) times the factors, and its tangent-space normal map
