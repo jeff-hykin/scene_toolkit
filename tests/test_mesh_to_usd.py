@@ -214,7 +214,7 @@ def test_default_and_texture_only_materials(work):
 
 def test_real_library_cars(work):
     """downloaded cars keep their material/texture counts and every mesh bound (car_sedan_2: 88 meshes, 16 materials,
-    15 textures; car_suv and car_hatch: body paint with glTF default factors); skipped where not cached"""
+    textures incl. metallic-roughness and normal maps read as such; car_suv and car_hatch: body paint with glTF default factors); skipped where not cached"""
     notes = []
     for name in ("car_sedan_2", "car_suv", "car_hatch"):
         glb = os.path.expanduser(f"~/.cache/recording2sim/assets/{name}/model.glb")
@@ -240,7 +240,17 @@ def check_car(glb, work):
     assert {p.GetCustomDataByKey("sourceName") for p in materials} == {m.name for m in source_materials.values()}, "car: material names changed"
     texture_dir = os.path.join(work, "car", "model_textures")
     textures = os.listdir(texture_dir) if os.path.isdir(texture_dir) else []
+    source_images |= {id(getattr(m, k)) for m in source_materials.values() for k in ("metallicRoughnessTexture", "normalTexture") if getattr(m, k, None) is not None}
     assert len(textures) == len(source_images), f"car: {len(textures)} texture files for {len(source_images)} source images"
+    # a metallicRoughnessTexture drives metallic (B) and roughness (G); the factor alone (glTF default 1) would make chrome
+    for material in source_materials.values():
+        if getattr(material, "metallicRoughnessTexture", None) is None:
+            continue
+        prim = next(p for p in materials if p.GetCustomDataByKey("sourceName") == material.name)
+        surface = UsdShade.Shader(prim.GetChild("PreviewSurface"))
+        for name, channel in (("metallic", "b"), ("roughness", "g")):
+            source, output, _ = surface.GetInput(name).GetConnectedSource()
+            assert source and output == channel, f"car: {material.name} {name} is not read from the texture's {channel}"
     lo, hi = bounds(out)
     size = hi - lo
     assert size[0] > size[1] > size[2], f"car: size {np.round(size, 2)} is not long in X, wide in Y, low in Z"

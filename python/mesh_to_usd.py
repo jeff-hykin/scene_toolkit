@@ -14,7 +14,7 @@ The correction sits on the default prim's children, never on the default prim it
 file and sets its own pose/scale on the reference keeps it. Materials live under the default prim (<root>/Looks), one
 per source material and named after it; each texture is written once, in its original format.
 
-Keeps the scene graph (one Xform per node), vertex colors, base colors, metallic/roughness factors and base color
+Keeps the scene graph (one Xform per node), vertex colors, base colors, metallic/roughness factors and textures, normal maps and base color
 textures. With --collision-hulls each mesh also gets a set of convex hulls from CoACD carrying UsdPhysics.CollisionAPI,
 so a simulator collides with the hulls and draws the original mesh.
 """
@@ -266,6 +266,36 @@ class Writer:
             shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(texture.ConnectableAPI(), "rgb")
         else:
             shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*map(float, base_rgba[:3])))
+        # glTF's metallicRoughnessTexture (G roughness, B metallic) times the factors, and its tangent-space normal map
+        metal_rough = getattr(source, "metallicRoughnessTexture", None)
+        normal_map = getattr(source, "normalTexture", None)
+        if metal_rough is not None or normal_map is not None:
+            reader = UsdShade.Shader.Define(self.stage, path.AppendChild("stReader"))
+            reader.CreateIdAttr("UsdPrimvarReader_float2")
+            reader.CreateInput("varname", Sdf.ValueTypeNames.String).Set("st")
+
+            def raw_texture(name, image, scale, bias):
+                texture = UsdShade.Shader.Define(self.stage, path.AppendChild(name))
+                texture.CreateIdAttr("UsdUVTexture")
+                texture.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(self.texture_file(image, f"{source_name}_{name}"))
+                texture.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("raw")
+                texture.CreateInput("wrapS", Sdf.ValueTypeNames.Token).Set("repeat")
+                texture.CreateInput("wrapT", Sdf.ValueTypeNames.Token).Set("repeat")
+                texture.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(*scale))
+                texture.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(*bias))
+                texture.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(reader.ConnectableAPI(), "result")
+                return texture
+
+            if metal_rough is not None:
+                texture = raw_texture("metallicRoughnessTexture", metal_rough, (1.0, float(roughness), float(metallic), 1.0), (0, 0, 0, 0))
+                texture.CreateOutput("g", Sdf.ValueTypeNames.Float)
+                texture.CreateOutput("b", Sdf.ValueTypeNames.Float)
+                shader.GetInput("roughness").ConnectToSource(texture.ConnectableAPI(), "g")
+                shader.GetInput("metallic").ConnectToSource(texture.ConnectableAPI(), "b")
+            if normal_map is not None:
+                texture = raw_texture("normalTexture", normal_map, (2, 2, 2, 1), (-1, -1, -1, 0))
+                texture.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
+                shader.CreateInput("normal", Sdf.ValueTypeNames.Normal3f).ConnectToSource(texture.ConnectableAPI(), "rgb")
         self.keep_alive.append(source)
         self.materials[key] = (material, base_rgba)
         return self.materials[key]
