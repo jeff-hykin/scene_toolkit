@@ -485,6 +485,31 @@ def test_alpha_mask_and_blend(work):
     assert not card.GetInput("opacity"), "OPAQUE ignores the texture's alpha"
 
 
+def test_names_unique_after_sanitizing(work):
+    """Node, mesh and material names that differ only in characters USD can't hold ("stuplp_01 - Default_0",
+    "stuplp_01_-_Default_0") become distinct prims (a _1 suffix), never one path written twice; a mesh named like its
+    node stays below it"""
+    scene = trimesh.Scene()
+    for index, name in enumerate(["stuplp_01 - Default_0", "stuplp_01_-_Default_0", "stuplp_01___Default_0"]):
+        box = trimesh.creation.box((0.2, 0.2, 1.0))
+        box.apply_translation((index, 0, 0))
+        box.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(name=name.replace("stuplp", "mat")))
+        scene.add_geometry(box, node_name=name, geom_name=name)
+    glb = os.path.join(work, "names.glb")
+    scene.export(glb)
+    out = os.path.join(work, "names", "model.usda")
+    os.makedirs(os.path.dirname(out))
+    convert(glb, out, "--root", "model")
+    stage = Usd.Stage.Open(out)
+    meshes = [str(p.GetPath()) for p in stage.Traverse() if p.IsA(UsdGeom.Mesh)]
+    assert len(meshes) == 3 and len(set(meshes)) == 3, f"names collided after sanitizing: {meshes}"
+    looks = [p.GetName() for p in stage.GetPrimAtPath("/model/Looks").GetChildren()]
+    assert len(looks) == len(set(looks)) == 3, f"material names collided: {looks}"
+    for prim in stage.Traverse():
+        names = [c.GetName() for c in prim.GetChildren()]
+        assert len(names) == len(set(names)), f"{prim.GetPath()} lists a child twice: {names}"
+
+
 def main():
     failures = 0
     with tempfile.TemporaryDirectory(prefix="mesh_to_usd_test_") as work:
